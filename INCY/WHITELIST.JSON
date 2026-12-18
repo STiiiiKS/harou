@@ -14,6 +14,7 @@
   "Geositeurl": "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/geosite.dat",
   "LastUpdated": "1797586194",
   "DnsHosts": {
+    "lkfl21.gi.nalog.ru": "213.24.64.175",
     "lkfl2.nalog.ru": "213.24.64.175",
     "lknpd.nalog.ru": "213.24.64.181"
   },
