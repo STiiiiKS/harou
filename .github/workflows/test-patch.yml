@@ -36,15 +36,35 @@ jobs:
 
           cd src
           for p in "${PATCHES[@]}"; do
-            if grep -qm1 '^diff --git a/src/' "../$p"; then STRIP=2; else STRIP=1; fi
-
-            # 1. Извлекаем путь после "a/" из первой строки файла 1.patch
-            # awk берет 3-е поле (a/путь/к/файлу) и обрезает первые 2 символа ("a/")
-            TARGET_FILE=$(head -n 1 "../$p" | awk '{print substr($3, 3)}')
-
-            echo "Extracted file to patch: $TARGET_FILE, its HASH: "
-            git hash-object "$TARGET_FILE"
-
-            echo "Testing PATCH $p (-p${STRIP})"
-            git apply --verbose --check "../$p"
+              PATCH_FILE="../$p"
+          
+              # Determine path stripping strategy
+              STRIP_ARGS=()
+              if grep -qm1 '^diff --git a/src/' "$PATCH_FILE"; then
+                  STRIP_ARGS=(-p2)
+              fi
+          
+              echo "Testing PATCH $p"
+          
+              # Extract all modified file paths from diff headers
+              while IFS= read -r TARGET_FILE; do
+          
+                  # Remove "src/" prefix when using -p2
+                  if ((${#STRIP_ARGS[@]})); then
+                      TARGET_FILE="${TARGET_FILE#src/}"
+                  fi
+          
+                  echo "Extracted file to patch: $TARGET_FILE, its HASH: "
+                  git hash-object "$TARGET_FILE"
+          
+                  echo "Testing PATCH $p for file: $TARGET_FILE"
+                  git apply --verbose --check "${STRIP_ARGS[@]}" --include="$TARGET_FILE" "$PATCH_FILE"
+          
+              done < <(
+                  awk '/^diff --git / {
+                      path = $3
+                      sub(/^a\//, "", path)
+                      print path
+                  }' "$PATCH_FILE"
+              )
           done
