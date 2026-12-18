@@ -1,0 +1,36 @@
+--- a/HAPP/DEFAULT.JSON
++++ b/HAPP/DEFAULT.JSON
+@@ -16,2 +16,3 @@
+  "DnsHosts": {
++    "lkfl21.gi.nalog.ru": "213.24.64.175",
+    "lkfl2.nalog.ru": "213.24.64.175",
+--- a/HAPP/JSONSUB.JSON
++++ b/HAPP/JSONSUB.JSON
+@@ -16,2 +16,3 @@
+  "DnsHosts": {
++    "lkfl21.gi.nalog.ru": "213.24.64.175",
+    "lkfl2.nalog.ru": "213.24.64.175",
+--- a/HAPP/WHITELIST.JSON
++++ b/HAPP/WHITELIST.JSON
+@@ -16,2 +16,3 @@
+  "DnsHosts": {
++    "lkfl21.gi.nalog.ru": "213.24.64.175",
+    "lkfl2.nalog.ru": "213.24.64.175",
+--- a/INCY/DEFAULT.JSON
++++ b/INCY/DEFAULT.JSON
+@@ -16,2 +16,3 @@
+  "DnsHosts": {
++    "lkfl21.gi.nalog.ru": "213.24.64.175",
+    "lkfl2.nalog.ru": "213.24.64.175",
+--- a/INCY/JSONSUB.JSON
++++ b/INCY/JSONSUB.JSON
+@@ -16,2 +16,3 @@
+  "DnsHosts": {
++    "lkfl21.gi.nalog.ru": "213.24.64.175",
+    "lkfl2.nalog.ru": "213.24.64.175",
+--- a/INCY/WHITELIST.JSON
++++ b/INCY/WHITELIST.JSON
+@@ -16,2 +16,3 @@
+  "DnsHosts": {
++    "lkfl21.gi.nalog.ru": "213.24.64.175",
+    "lkfl2.nalog.ru": "213.24.64.175",
