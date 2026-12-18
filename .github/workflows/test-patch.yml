@@ -1,0 +1,49 @@
+# .github/workflows/test-patch.yml
+
+name: test-patch
+
+on:
+  workflow_dispatch:
+
+jobs:
+  # ─────────────── 1. Test patch ───────────────
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Test GIT-patches
+        run: |
+          shopt -s nullglob
+          PATCHES=(patch/*.patch)
+
+          echo "Found patches: ${PATCHES}"
+          if [ "${#PATCHES[@]}" -eq 0 ]; then
+            echo "::warning::No patches found in patches/"
+          fi
+
+          for p in "${PATCHES[@]}"; do
+            echo "Testing PATCH $p"
+            git apply --reject --whitespace=fix --verbose --check "$p"
+          done
+
+#          {
+#            echo "tag=${TAG}"
+#            echo "version=${TAG#v}"
+#            echo "sha=${SHA}"
+#            echo "changed=${CHANGED}"
+#          } >> "$GITHUB_OUTPUT"
+#
+#          {
+#            echo "### Release resolved"
+#            echo ""
+#            echo "- Tag: \`${TAG}\`"
+#            echo "- Commit: \`${SHA}\`"
+#            echo "- Recorded in \`src\`: \`${OLD}\`"
+#            echo "- Pointer changes: **${CHANGED}**"
+#          } >> "$GITHUB_STEP_SUMMARY"
