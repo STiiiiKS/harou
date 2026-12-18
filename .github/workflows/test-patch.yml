@@ -36,7 +36,7 @@ jobs:
 
           for p in "${PATCHES[@]}"; do
             echo "Testing PATCH $p"
-            git apply --reject --whitespace=fix --verbose --check "$p"
+            git apply --verbose --check "$p"
           done
 
 #          {
