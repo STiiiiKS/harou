@@ -18,43 +18,31 @@ on:
     types: [update-routing-configs]
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: update-routing-configs-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  update:
+  sync_submodule:
+    name: 1. Synchronize source submodule
     runs-on: ubuntu-latest
     outputs:
-      happ_default: ${{ steps.routing.outputs.happ_default }}
-      happ_whitelist: ${{ steps.routing.outputs.happ_whitelist }}
-      happ_json: ${{ steps.routing.outputs.happ_json }}
-      incy_default: ${{ steps.routing.outputs.incy_default }}
-      incy_whitelist: ${{ steps.routing.outputs.incy_whitelist }}
-      incy_json: ${{ steps.routing.outputs.incy_json }}
       src_dir: ${{ steps.submodule.outputs.src_dir }}
+      src_repo: ${{ steps.submodule.outputs.src_repo }}
+      src_branch: ${{ steps.submodule.outputs.src_branch }}
       src_commit: ${{ steps.submodule.outputs.src_commit }}
-      patch_count: ${{ steps.patches.outputs.patch_count }}
-      patch_failed_count: ${{ steps.patches.outputs.patch_failed_count }}
-      patch_total_count: ${{ steps.patches.outputs.patch_total_count }}
-      patch_status: ${{ steps.patches.outputs.patch_status }}
-      copied_json_count: ${{ steps.routing.outputs.copied_json_count }}
-      generated_deeplink_count: ${{ steps.routing.outputs.generated_deeplink_count }}
-      config_manifest_json: ${{ steps.routing.outputs.config_manifest_json }}
-      repo_commit_sha: ${{ steps.repo_commit.outputs.commit_sha }}
-      repo_commit_status: ${{ steps.repo_commit.outputs.commit_status }}
-      repo_committed_file_count: ${{ steps.repo_commit.outputs.committed_file_count }}
+      submodule_action: ${{ steps.submodule.outputs.submodule_action }}
 
     steps:
       - name: Checkout workflow repository
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-          persist-credentials: true
+          submodules: false
 
-      - name: Initialize and update source submodule
+      - name: Initialize, update, and package source submodule
         id: submodule
         shell: bash
         env:
@@ -85,8 +73,8 @@ jobs:
               exit 1
             fi
 
-            SUBMODULE_KEY="$(git config --file .gitmodules --get-regexp '^submodule\..*\.path$' \
-              | awk -v path="$SRC_DIR" '$2 == path { sub(/\.path$/, "", $1); print $1; exit }')"
+            SUBMODULE_KEY="$(git config --file .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null \
+              | awk -v path="$SRC_DIR" '$2 == path { sub(/\.path$/, "", $1); print $1; exit }' || true)"
 
             if [[ -z "$SUBMODULE_KEY" ]]; then
               echo "ERROR: No .gitmodules entry was found for $SRC_DIR."
@@ -114,6 +102,8 @@ jobs:
           fi
 
           SRC_COMMIT="$(git -C "$SRC_DIR" rev-parse HEAD)"
+          ARCHIVE="$RUNNER_TEMP/source-submodule.tar.gz"
+          tar -czf "$ARCHIVE" --exclude='.git' -C "$SRC_DIR" .
 
           {
             echo "src_dir=$SRC_DIR"
@@ -124,22 +114,65 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           {
-            echo "## Source submodule"
+            echo "## Source submodule synchronization"
             echo
             echo "- **Action:** $SUBMODULE_ACTION"
             echo "- **Path:** \`$SRC_DIR\`"
             echo "- **Repository:** $SRC_REPO"
             echo "- **Branch:** \`$SRC_BRANCH\`"
             echo "- **Commit:** \`$SRC_COMMIT\`"
+            echo "- **Source archive:** created successfully"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Apply Git patches to source submodule
+      - name: Upload synchronized source tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-submodule
+          path: ${{ runner.temp }}/source-submodule.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  apply_patches:
+    name: 2. Apply patches
+    runs-on: ubuntu-latest
+    needs: sync_submodule
+    outputs:
+      patch_count: ${{ steps.patches.outputs.patch_count }}
+      patch_failed_count: ${{ steps.patches.outputs.patch_failed_count }}
+      patch_total_count: ${{ steps.patches.outputs.patch_total_count }}
+      patch_status: ${{ steps.patches.outputs.patch_status }}
+      applied_patch_files_json: ${{ steps.patches.outputs.applied_patch_files_json }}
+      failed_patch_files_json: ${{ steps.patches.outputs.failed_patch_files_json }}
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Download synchronized source tree
+        uses: actions/download-artifact@v4
+        with:
+          name: source-submodule
+          path: ${{ runner.temp }}/source-submodule
+
+      - name: Apply patches and package patched source
         id: patches
         shell: bash
         env:
-          SRC_DIR: ${{ vars.SRC_DIR || 'src' }}
+          SRC_DIR: ${{ needs.sync_submodule.outputs.src_dir }}
         run: |
           set -euo pipefail
+
+          SOURCE_ARCHIVE="$RUNNER_TEMP/source-submodule/source-submodule.tar.gz"
+          if [[ ! -f "$SOURCE_ARCHIVE" ]]; then
+            echo "ERROR: Synchronized source artifact was not found."
+            exit 1
+          fi
+
+          mkdir -p "$SRC_DIR"
+          tar -xzf "$SOURCE_ARCHIVE" -C "$SRC_DIR"
 
           PATCH_COUNT=0
           PATCH_FAILED_COUNT=0
@@ -195,16 +228,17 @@ jobs:
             PATCH_STATUS="none"
           fi
 
-          PATCH_FILES_JSON="$(printf '%s\n' "${PATCH_FILES[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
           APPLIED_PATCH_FILES_JSON="$(printf '%s\n' "${APPLIED_PATCH_FILES[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
           FAILED_PATCH_FILES_JSON="$(printf '%s\n' "${FAILED_PATCH_FILES[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+
+          PATCHED_ARCHIVE="$RUNNER_TEMP/patched-source-submodule.tar.gz"
+          tar -czf "$PATCHED_ARCHIVE" --exclude='.git' -C "$SRC_DIR" .
 
           {
             echo "patch_count=$PATCH_COUNT"
             echo "patch_failed_count=$PATCH_FAILED_COUNT"
             echo "patch_total_count=$PATCH_TOTAL_COUNT"
             echo "patch_status=$PATCH_STATUS"
-            echo "patch_files_json=$PATCH_FILES_JSON"
             echo "applied_patch_files_json=$APPLIED_PATCH_FILES_JSON"
             echo "failed_patch_files_json=$FAILED_PATCH_FILES_JSON"
           } >> "$GITHUB_OUTPUT"
@@ -230,15 +264,63 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload patched source tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: patched-source-submodule
+          path: ${{ runner.temp }}/patched-source-submodule.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  generate_configs:
+    name: 3. Generate JSON and deeplinks
+    runs-on: ubuntu-latest
+    needs:
+      - sync_submodule
+      - apply_patches
+    outputs:
+      happ_default: ${{ steps.routing.outputs.happ_default }}
+      happ_whitelist: ${{ steps.routing.outputs.happ_whitelist }}
+      happ_json: ${{ steps.routing.outputs.happ_json }}
+      incy_default: ${{ steps.routing.outputs.incy_default }}
+      incy_whitelist: ${{ steps.routing.outputs.incy_whitelist }}
+      incy_json: ${{ steps.routing.outputs.incy_json }}
+      copied_json_count: ${{ steps.routing.outputs.copied_json_count }}
+      generated_deeplink_count: ${{ steps.routing.outputs.generated_deeplink_count }}
+      processed_dir_count: ${{ steps.routing.outputs.processed_dir_count }}
+      config_manifest_json: ${{ steps.routing.outputs.config_manifest_json }}
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Download patched source tree
+        uses: actions/download-artifact@v4
+        with:
+          name: patched-source-submodule
+          path: ${{ runner.temp }}/patched-source-submodule
+
       - name: Copy patched JSON files and generate deeplinks
         id: routing
         shell: bash
         env:
-          SRC_DIR: ${{ vars.SRC_DIR || 'src' }}
+          SRC_DIR: ${{ needs.sync_submodule.outputs.src_dir }}
         run: |
           set -euo pipefail
           export TZ=UTC
           shopt -s nullglob
+
+          PATCHED_ARCHIVE="$RUNNER_TEMP/patched-source-submodule/patched-source-submodule.tar.gz"
+          if [[ ! -f "$PATCHED_ARCHIVE" ]]; then
+            echo "ERROR: Patched source artifact was not found."
+            exit 1
+          fi
+
+          mkdir -p "$SRC_DIR"
+          tar -xzf "$PATCHED_ARCHIVE" -C "$SRC_DIR"
 
           GEOIP_REPO="hydraponique/roscomvpn-geoip"
           GEOSITE_REPO="hydraponique/roscomvpn-geosite"
@@ -280,7 +362,6 @@ jobs:
           GENERATED_DEEPLINK_COUNT=0
           PROCESSED_DIR_COUNT=0
           CONFIG_MANIFEST='[]'
-          PROCESSED_DIR_NAMES=()
 
           for SOURCE_CONFIG_DIR in "$SRC_DIR"/*/; do
             [[ -d "$SOURCE_CONFIG_DIR" ]] || continue
@@ -306,7 +387,7 @@ jobs:
             CONFIG_JSON_NAMES=()
             CONFIG_DEEPLINK_NAMES=()
 
-            # Copy every JSON file after patches have been applied to the submodule.
+            # Copy all source JSON files after patch application.
             for SOURCE_JSON in "${SOURCE_JSON_FILES[@]}"; do
               JSON_NAME="$(basename "$SOURCE_JSON")"
               OUTPUT_JSON="$OUTPUT_DIR/$JSON_NAME"
@@ -376,7 +457,6 @@ jobs:
               GENERATED_DEEPLINK_COUNT=$((GENERATED_DEEPLINK_COUNT + 1))
             done
 
-            PROCESSED_DIR_NAMES+=("$CONFIG_NAME")
             PROCESSED_DIR_COUNT=$((PROCESSED_DIR_COUNT + 1))
 
             CONFIG_JSON_NAMES_JSON="$(printf '%s\n' "${CONFIG_JSON_NAMES[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
@@ -398,7 +478,7 @@ jobs:
             exit 1
           fi
 
-          # The deploy job requires the original HAPP and INCY routing endpoints.
+          # The deployment job requires the original HAPP and INCY routing endpoints.
           for REQUIRED_DIR in HAPP INCY; do
             for REQUIRED_FILE in DEFAULT WHITELIST JSONSUB; do
               if [[ ! -s "$GITHUB_WORKSPACE/$REQUIRED_DIR/$REQUIRED_FILE.JSON" || \
@@ -435,7 +515,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           {
-            echo "## Routing configuration generation"
+            echo "## JSON and deeplink generation"
             echo
             echo "- **GeoIP release tag:** \`$GEOIP_TAG\`"
             echo "- **GeoSite release tag:** \`$GEOSITE_TAG\`"
@@ -446,48 +526,153 @@ jobs:
             echo
             echo "| Directory | URI scheme | JSON files | Deeplinks |"
             echo "|---|---|---:|---:|"
-            jq -r '.[] | "| `\(.directory)` | `\(.scheme)` | \(.json_files | length) | \(.deeplink_files | length) |"' <<< "$CONFIG_MANIFEST"
-            echo
-            echo "Generated JSON and deeplink files are prepared for commit to the workflow repository. The source submodule remote is never modified."
+            jq -r '.[] | "| \(.directory) | \(.scheme) | \(.json_files | length) | \(.deeplink_files | length) |"' <<< "$CONFIG_MANIFEST"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Commit and push generated files to workflow repository
-        id: repo_commit
+      - name: Package generated configuration files
         shell: bash
         env:
-          SRC_DIR: ${{ steps.submodule.outputs.src_dir }}
           CONFIG_MANIFEST_JSON: ${{ steps.routing.outputs.config_manifest_json }}
         run: |
           set -euo pipefail
 
+          mapfile -t CONFIG_DIRS < <(jq -r '.[].directory' <<< "$CONFIG_MANIFEST_JSON")
+          if (( ${#CONFIG_DIRS[@]} == 0 )); then
+            echo "ERROR: No generated configuration directories were found in the manifest."
+            exit 1
+          fi
+
+          tar -czf "$RUNNER_TEMP/generated-routing-files.tar.gz" \
+            -C "$GITHUB_WORKSPACE" "${CONFIG_DIRS[@]}"
+
+      - name: Upload generated configuration files
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-routing-files
+          path: ${{ runner.temp }}/generated-routing-files.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  commit_generated:
+    name: 4. Commit generated files to workflow repository
+    runs-on: ubuntu-latest
+    needs:
+      - sync_submodule
+      - generate_configs
+    permissions:
+      contents: write
+    outputs:
+      commit_sha: ${{ steps.commit.outputs.commit_sha }}
+      commit_status: ${{ steps.commit.outputs.commit_status }}
+      committed_file_count: ${{ steps.commit.outputs.committed_file_count }}
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+          submodules: false
+
+      - name: Download generated configuration files
+        uses: actions/download-artifact@v4
+        with:
+          name: generated-routing-files
+          path: ${{ runner.temp }}/generated-routing-files
+
+      - name: Commit and push generated files
+        id: commit
+        shell: bash
+        env:
+          SRC_DIR: ${{ needs.sync_submodule.outputs.src_dir }}
+          SRC_REPO: ${{ needs.sync_submodule.outputs.src_repo }}
+          SRC_BRANCH: ${{ needs.sync_submodule.outputs.src_branch }}
+          SRC_COMMIT: ${{ needs.sync_submodule.outputs.src_commit }}
+          CONFIG_MANIFEST_JSON: ${{ needs.generate_configs.outputs.config_manifest_json }}
+        run: |
+          set -euo pipefail
+
           if [[ "$GITHUB_REF" != refs/heads/* ]]; then
-            echo "ERROR: This workflow must run on a branch to commit generated files. Current ref: $GITHUB_REF"
+            echo "ERROR: Generated files can only be committed from a branch. Current ref: $GITHUB_REF"
             exit 1
           fi
 
-          if [[ -z "$CONFIG_MANIFEST_JSON" ]]; then
-            echo "ERROR: Routing configuration manifest is empty."
+          if [[ -z "$CONFIG_MANIFEST_JSON" || -z "$SRC_COMMIT" ]]; then
+            echo "ERROR: The configuration manifest or source commit is empty."
             exit 1
           fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          GENERATED_ARCHIVE="$RUNNER_TEMP/generated-routing-files/generated-routing-files.tar.gz"
+          if [[ ! -f "$GENERATED_ARCHIVE" ]]; then
+            echo "ERROR: Generated configuration artifact was not found."
+            exit 1
+          fi
 
-          # Stage only generated JSON/deeplink files and the source submodule pointer.
+          # Remove stale generated files so deleted source JSON files are also removed from the repository.
           while IFS= read -r CONFIG_DIR; do
             [[ -n "$CONFIG_DIR" ]] || continue
-
             if [[ ! "$CONFIG_DIR" =~ ^[A-Za-z][A-Za-z0-9+.-]*$ ]]; then
               echo "ERROR: Invalid configuration directory in manifest: $CONFIG_DIR"
               exit 1
             fi
+            mkdir -p "$CONFIG_DIR"
+            find "$CONFIG_DIR" -maxdepth 1 -type f \
+              \( -name '*.JSON' -o -name '*.DEEPLINK' \) -delete
+          done < <(jq -r '.[].directory' <<< "$CONFIG_MANIFEST_JSON")
 
+          tar -xzf "$GENERATED_ARCHIVE" -C "$GITHUB_WORKSPACE"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Register or update the submodule pointer to the exact source revision used by this run.
+          if git ls-files --stage -- "$SRC_DIR" | awk '$1 == "160000" { found = 1 } END { exit !found }'; then
+            if [[ ! -f .gitmodules ]]; then
+              echo "ERROR: $SRC_DIR is indexed as a submodule, but .gitmodules is missing."
+              exit 1
+            fi
+
+            SUBMODULE_KEY="$(git config --file .gitmodules --get-regexp '^submodule\..*\.path$' 2>/dev/null \
+              | awk -v path="$SRC_DIR" '$2 == path { sub(/\.path$/, "", $1); print $1; exit }' || true)"
+
+            if [[ -z "$SUBMODULE_KEY" ]]; then
+              echo "ERROR: No .gitmodules entry was found for $SRC_DIR."
+              exit 1
+            fi
+
+            git config --file .gitmodules "${SUBMODULE_KEY}.url" "$SRC_REPO"
+            git config --file .gitmodules "${SUBMODULE_KEY}.branch" "$SRC_BRANCH"
+            git submodule sync -- "$SRC_DIR"
+            git submodule update --init -- "$SRC_DIR"
+          else
+            if [[ -e "$SRC_DIR" ]]; then
+              if [[ -d "$SRC_DIR" ]] && [[ -z "$(find "$SRC_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+                rmdir "$SRC_DIR"
+              else
+                echo "ERROR: $SRC_DIR exists but is not a registered submodule and is not empty."
+                exit 1
+              fi
+            fi
+
+            git submodule add -b "$SRC_BRANCH" "$SRC_REPO" "$SRC_DIR"
+          fi
+
+          git -C "$SRC_DIR" remote set-url origin "$SRC_REPO"
+          git -C "$SRC_DIR" fetch --no-tags origin "$SRC_COMMIT"
+          git -C "$SRC_DIR" checkout --detach "$SRC_COMMIT"
+
+          # Stage only generated JSON/deeplink files; do not stage unrelated files in these directories.
+          while IFS= read -r CONFIG_DIR; do
+            [[ -n "$CONFIG_DIR" ]] || continue
             git add -A -- \
               ":(glob)$CONFIG_DIR/*.JSON" \
               ":(glob)$CONFIG_DIR/*.DEEPLINK"
           done < <(jq -r '.[].directory' <<< "$CONFIG_MANIFEST_JSON")
 
-          # Record the upstream submodule revision used for this generation without pushing to its remote.
+          # Stage the submodule gitlink and any new or updated submodule metadata in the workflow repository.
+          if [[ -f .gitmodules ]]; then
+            git add -- .gitmodules
+          fi
           git add -- "$SRC_DIR"
 
           STAGED_FILE_COUNT="$(git diff --cached --name-only | wc -l | tr -d '[:space:]')"
@@ -522,26 +707,38 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
-    needs: update
+    name: 5. Deploy to servers
     runs-on: ubuntu-latest
+    needs:
+      - generate_configs
+      - commit_generated
     steps:
       - name: Deploy routing configuration to servers
         id: deploy
         shell: bash
         env:
-          HAPP_DEFAULT: ${{ needs.update.outputs.happ_default }}
-          HAPP_WHITELIST: ${{ needs.update.outputs.happ_whitelist }}
-          HAPP_JSON: ${{ needs.update.outputs.happ_json }}
-          INCY_DEFAULT: ${{ needs.update.outputs.incy_default }}
-          INCY_WHITELIST: ${{ needs.update.outputs.incy_whitelist }}
-          INCY_JSON: ${{ needs.update.outputs.incy_json }}
+          HAPP_DEFAULT: ${{ needs.generate_configs.outputs.happ_default }}
+          HAPP_WHITELIST: ${{ needs.generate_configs.outputs.happ_whitelist }}
+          HAPP_JSON: ${{ needs.generate_configs.outputs.happ_json }}
+          INCY_DEFAULT: ${{ needs.generate_configs.outputs.incy_default }}
+          INCY_WHITELIST: ${{ needs.generate_configs.outputs.incy_whitelist }}
+          INCY_JSON: ${{ needs.generate_configs.outputs.incy_json }}
           DEPLOY_SERVERS: ${{ secrets.DEPLOY_SERVERS }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
         run: |
           set -euo pipefail
 
-          if [[ -z "$DEPLOY_SERVERS" ]]; then
-            echo "DEPLOY_SERVERS secret is empty, exiting."
+          # Skip deployment successfully when no server list has been configured.
+          if [[ -z "${DEPLOY_SERVERS//[[:space:],]/}" ]]; then
+            echo "deploy_status=skipped" >> "$GITHUB_OUTPUT"
+            {
+              echo "## Deployment"
+              echo
+              echo "- **Status:** Skipped"
+              echo "- **Reason:** The DEPLOY_SERVERS secret is empty."
+              echo "- No SSH setup or remote commands were executed."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "DEPLOY_SERVERS is empty; deployment skipped."
             exit 0
           fi
 
@@ -706,7 +903,13 @@ jobs:
             fi
           done
 
+          DEPLOY_STATUS="success"
+          if (( FAIL_COUNT > 0 )); then
+            DEPLOY_STATUS="failed"
+          fi
+
           {
+            echo "deploy_status=$DEPLOY_STATUS"
             echo "servers_total=$TOTAL"
             echo "servers_updated=$UPDATED_COUNT"
             echo "servers_up_to_date=$UP_TO_DATE_COUNT"
@@ -716,6 +919,7 @@ jobs:
           {
             echo "## Deployment"
             echo
+            echo "- **Status:** $DEPLOY_STATUS"
             echo "- **Servers:** $TOTAL"
             echo "- **Updated:** $UPDATED_COUNT"
             echo "- **Already up to date:** $UP_TO_DATE_COUNT"
