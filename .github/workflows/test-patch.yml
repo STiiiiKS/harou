@@ -17,6 +17,13 @@ jobs:
         with:
           ref: main
 
+      - name: Init git submodule - src
+        run: |
+          shopt -s nullglob
+          # init src submodule
+          git submodule update --init --depth 1 src
+          echo "src is at $(git -C src rev-parse HEAD)"
+
       - name: Test GIT-patches
         run: |
           shopt -s nullglob
