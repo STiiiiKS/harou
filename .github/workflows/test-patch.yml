@@ -33,7 +33,8 @@ jobs:
           if [ "${#PATCHES[@]}" -eq 0 ]; then
             echo "::warning::No patches found in patches/"
           fi
-
+          
+          cd src
           for p in "${PATCHES[@]}"; do
             echo "Testing PATCH $p"
             git apply --verbose --check "$p"
