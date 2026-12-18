@@ -1,0 +1,732 @@
+name: Update Routing Configs
+
+on:
+  workflow_dispatch:
+
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "README.md"
+      - ".gitignore"
+      - "LICENSE"
+
+  schedule:
+    - cron: "0 4 * * *"
+
+  repository_dispatch:
+    types: [update-routing-configs]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-routing-configs-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    outputs:
+      happ_default: ${{ steps.routing.outputs.happ_default }}
+      happ_whitelist: ${{ steps.routing.outputs.happ_whitelist }}
+      happ_json: ${{ steps.routing.outputs.happ_json }}
+      incy_default: ${{ steps.routing.outputs.incy_default }}
+      incy_whitelist: ${{ steps.routing.outputs.incy_whitelist }}
+      incy_json: ${{ steps.routing.outputs.incy_json }}
+      src_dir: ${{ steps.submodule.outputs.src_dir }}
+      src_commit: ${{ steps.submodule.outputs.src_commit }}
+      patch_count: ${{ steps.patches.outputs.patch_count }}
+      patch_failed_count: ${{ steps.patches.outputs.patch_failed_count }}
+      patch_total_count: ${{ steps.patches.outputs.patch_total_count }}
+      patch_status: ${{ steps.patches.outputs.patch_status }}
+      copied_json_count: ${{ steps.routing.outputs.copied_json_count }}
+      generated_deeplink_count: ${{ steps.routing.outputs.generated_deeplink_count }}
+      config_manifest_json: ${{ steps.routing.outputs.config_manifest_json }}
+      repo_commit_sha: ${{ steps.repo_commit.outputs.commit_sha }}
+      repo_commit_status: ${{ steps.repo_commit.outputs.commit_status }}
+      repo_committed_file_count: ${{ steps.repo_commit.outputs.committed_file_count }}
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Initialize and update source submodule
+        id: submodule
+        shell: bash
+        env:
+          SRC_DIR: ${{ vars.SRC_DIR || 'src' }}
+          SRC_REPO: ${{ vars.SRC_REPO || 'https://github.com/hydraponique/roscomvpn-routing.git' }}
+          SRC_BRANCH: ${{ vars.SRC_BRANCH || 'main' }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$SRC_DIR" || "$SRC_DIR" == "." || "$SRC_DIR" == /* || "$SRC_DIR" =~ (^|/)\.\.?(/|$) ]]; then
+            echo "ERROR: SRC_DIR must be a non-empty relative path without '.' or '..' components."
+            exit 1
+          fi
+
+          if [[ "$SRC_DIR" =~ [[:space:]] ]]; then
+            echo "ERROR: SRC_DIR must not contain whitespace."
+            exit 1
+          fi
+
+          if [[ -z "$SRC_REPO" || -z "$SRC_BRANCH" ]]; then
+            echo "ERROR: SRC_REPO and SRC_BRANCH must not be empty."
+            exit 1
+          fi
+
+          if git ls-files --stage -- "$SRC_DIR" | awk '$1 == "160000" { found = 1 } END { exit !found }'; then
+            if [[ ! -f .gitmodules ]]; then
+              echo "ERROR: $SRC_DIR is indexed as a submodule, but .gitmodules is missing."
+              exit 1
+            fi
+
+            SUBMODULE_KEY="$(git config --file .gitmodules --get-regexp '^submodule\..*\.path$' \
+              | awk -v path="$SRC_DIR" '$2 == path { sub(/\.path$/, "", $1); print $1; exit }')"
+
+            if [[ -z "$SUBMODULE_KEY" ]]; then
+              echo "ERROR: No .gitmodules entry was found for $SRC_DIR."
+              exit 1
+            fi
+
+            git config --file .gitmodules "${SUBMODULE_KEY}.url" "$SRC_REPO"
+            git config --file .gitmodules "${SUBMODULE_KEY}.branch" "$SRC_BRANCH"
+            git submodule sync -- "$SRC_DIR"
+            git submodule update --init --remote -- "$SRC_DIR"
+            SUBMODULE_ACTION="updated existing submodule"
+          else
+            if [[ -e "$SRC_DIR" ]]; then
+              if [[ -d "$SRC_DIR" ]] && [[ -z "$(find "$SRC_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+                rmdir "$SRC_DIR"
+              else
+                echo "ERROR: $SRC_DIR exists but is not a registered submodule and is not empty."
+                exit 1
+              fi
+            fi
+
+            git submodule add -b "$SRC_BRANCH" "$SRC_REPO" "$SRC_DIR"
+            git submodule update --init --remote -- "$SRC_DIR"
+            SUBMODULE_ACTION="added new submodule"
+          fi
+
+          SRC_COMMIT="$(git -C "$SRC_DIR" rev-parse HEAD)"
+
+          {
+            echo "src_dir=$SRC_DIR"
+            echo "src_repo=$SRC_REPO"
+            echo "src_branch=$SRC_BRANCH"
+            echo "src_commit=$SRC_COMMIT"
+            echo "submodule_action=$SUBMODULE_ACTION"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Source submodule"
+            echo
+            echo "- **Action:** $SUBMODULE_ACTION"
+            echo "- **Path:** \`$SRC_DIR\`"
+            echo "- **Repository:** $SRC_REPO"
+            echo "- **Branch:** \`$SRC_BRANCH\`"
+            echo "- **Commit:** \`$SRC_COMMIT\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply Git patches to source submodule
+        id: patches
+        shell: bash
+        env:
+          SRC_DIR: ${{ vars.SRC_DIR || 'src' }}
+        run: |
+          set -euo pipefail
+
+          PATCH_COUNT=0
+          PATCH_FAILED_COUNT=0
+          PATCH_FILES=()
+          APPLIED_PATCH_FILES=()
+          FAILED_PATCH_FILES=()
+          PATCH_SUMMARY_ROWS=()
+
+          if [[ -d patches ]]; then
+            while IFS= read -r -d '' PATCH_FILE; do
+              PATCH_FILES+=("$PATCH_FILE")
+            done < <(find patches -type f \( -iname '*.patch' -o -iname '*.diff' \) -print0 | sort -z)
+          fi
+
+          for PATCH_FILE in "${PATCH_FILES[@]}"; do
+            PATCH_PATH="$GITHUB_WORKSPACE/$PATCH_FILE"
+            echo "Checking patch: $PATCH_FILE"
+
+            if PATCH_CHECK_OUTPUT="$(git -C "$SRC_DIR" apply --check "$PATCH_PATH" 2>&1)"; then
+              if PATCH_APPLY_OUTPUT="$(git -C "$SRC_DIR" apply "$PATCH_PATH" 2>&1)"; then
+                echo "APPLIED: $PATCH_FILE"
+                PATCH_COUNT=$((PATCH_COUNT + 1))
+                APPLIED_PATCH_FILES+=("$PATCH_FILE")
+                PATCH_SUMMARY_ROWS+=("| \`$PATCH_FILE\` | Applied | - |")
+              else
+                echo "FAILED: $PATCH_FILE (git apply)"
+                [[ -z "$PATCH_APPLY_OUTPUT" ]] || printf '%s\n' "$PATCH_APPLY_OUTPUT"
+                PATCH_FAILED_COUNT=$((PATCH_FAILED_COUNT + 1))
+                FAILED_PATCH_FILES+=("$PATCH_FILE")
+                PATCH_REASON="${PATCH_APPLY_OUTPUT%%$'\n'*}"
+                PATCH_REASON="${PATCH_REASON//|/\\|}"
+                PATCH_SUMMARY_ROWS+=("| \`$PATCH_FILE\` | **Failed** | git apply: $PATCH_REASON |")
+              fi
+            else
+              echo "FAILED: $PATCH_FILE (git apply --check)"
+              [[ -z "$PATCH_CHECK_OUTPUT" ]] || printf '%s\n' "$PATCH_CHECK_OUTPUT"
+              PATCH_FAILED_COUNT=$((PATCH_FAILED_COUNT + 1))
+              FAILED_PATCH_FILES+=("$PATCH_FILE")
+              PATCH_REASON="${PATCH_CHECK_OUTPUT%%$'\n'*}"
+              PATCH_REASON="${PATCH_REASON//|/\\|}"
+              PATCH_SUMMARY_ROWS+=("| \`$PATCH_FILE\` | **Failed** | git apply --check: $PATCH_REASON |")
+            fi
+          done
+
+          PATCH_TOTAL_COUNT=${#PATCH_FILES[@]}
+          if (( PATCH_FAILED_COUNT > 0 && PATCH_COUNT > 0 )); then
+            PATCH_STATUS="partial"
+          elif (( PATCH_FAILED_COUNT > 0 )); then
+            PATCH_STATUS="failed"
+          elif (( PATCH_COUNT > 0 )); then
+            PATCH_STATUS="success"
+          else
+            PATCH_STATUS="none"
+          fi
+
+          PATCH_FILES_JSON="$(printf '%s\n' "${PATCH_FILES[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+          APPLIED_PATCH_FILES_JSON="$(printf '%s\n' "${APPLIED_PATCH_FILES[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+          FAILED_PATCH_FILES_JSON="$(printf '%s\n' "${FAILED_PATCH_FILES[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+
+          {
+            echo "patch_count=$PATCH_COUNT"
+            echo "patch_failed_count=$PATCH_FAILED_COUNT"
+            echo "patch_total_count=$PATCH_TOTAL_COUNT"
+            echo "patch_status=$PATCH_STATUS"
+            echo "patch_files_json=$PATCH_FILES_JSON"
+            echo "applied_patch_files_json=$APPLIED_PATCH_FILES_JSON"
+            echo "failed_patch_files_json=$FAILED_PATCH_FILES_JSON"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Patch application"
+            echo
+            echo "- **Status:** $PATCH_STATUS"
+            echo "- **Patches found:** $PATCH_TOTAL_COUNT"
+            echo "- **Applied:** $PATCH_COUNT"
+            echo "- **Failed:** $PATCH_FAILED_COUNT"
+            echo
+            if (( PATCH_TOTAL_COUNT > 0 )); then
+              echo "| Patch | Result | Details |"
+              echo "|---|---|---|"
+              printf '%s\n' "${PATCH_SUMMARY_ROWS[@]}"
+            else
+              echo "No patch files were found in \`patches/\`."
+            fi
+            if (( PATCH_FAILED_COUNT > 0 )); then
+              echo
+              echo "> **Warning:** One or more patches could not be applied. Processing will continue with the successfully patched source tree."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Copy patched JSON files and generate deeplinks
+        id: routing
+        shell: bash
+        env:
+          SRC_DIR: ${{ vars.SRC_DIR || 'src' }}
+        run: |
+          set -euo pipefail
+          export TZ=UTC
+          shopt -s nullglob
+
+          GEOIP_REPO="hydraponique/roscomvpn-geoip"
+          GEOSITE_REPO="hydraponique/roscomvpn-geosite"
+
+          latest_tag() {
+            git ls-remote --tags "https://github.com/${1}.git" \
+              | awk '{print $2}' \
+              | sed -E 's@refs/tags/@@; s@\^\{\}@@' \
+              | grep -E '^[0-9]{12}$' \
+              | sort -r \
+              | head -n 1 || true
+          }
+
+          epoch_to_tag_utc() {
+            local epoch="${1:-0}"
+            if [[ "$epoch" =~ ^[0-9]+$ ]] && (( epoch > 0 )); then
+              date -u -d "@$epoch" +%Y%m%d%H%M
+            else
+              printf '000000000000'
+            fi
+          }
+
+          if [[ ! -d "$SRC_DIR" ]]; then
+            echo "ERROR: Source directory does not exist: $SRC_DIR"
+            exit 1
+          fi
+
+          GEOIP_TAG="$(latest_tag "$GEOIP_REPO")"
+          GEOSITE_TAG="$(latest_tag "$GEOSITE_REPO")"
+
+          if [[ -z "$GEOIP_TAG" || -z "$GEOSITE_TAG" ]]; then
+            echo "ERROR: Could not determine the latest GeoIP/GeoSite release tags."
+            exit 1
+          fi
+
+          MAX_TAG="$(printf '%s\n%s\n' "$GEOIP_TAG" "$GEOSITE_TAG" | sort -r | head -n 1)"
+
+          COPIED_JSON_COUNT=0
+          GENERATED_DEEPLINK_COUNT=0
+          PROCESSED_DIR_COUNT=0
+          CONFIG_MANIFEST='[]'
+          PROCESSED_DIR_NAMES=()
+
+          for SOURCE_CONFIG_DIR in "$SRC_DIR"/*/; do
+            [[ -d "$SOURCE_CONFIG_DIR" ]] || continue
+
+            SOURCE_JSON_FILES=("$SOURCE_CONFIG_DIR"*.JSON)
+            (( ${#SOURCE_JSON_FILES[@]} > 0 )) || continue
+
+            CONFIG_NAME="$(basename "$SOURCE_CONFIG_DIR")"
+            SCHEME="$(printf '%s' "$CONFIG_NAME" | tr '[:upper:]' '[:lower:]')"
+
+            if [[ ! "$SCHEME" =~ ^[a-z][a-z0-9+.-]*$ ]]; then
+              echo "ERROR: Directory name '$CONFIG_NAME' cannot be used as a URI scheme."
+              exit 1
+            fi
+
+            OUTPUT_DIR="$GITHUB_WORKSPACE/$CONFIG_NAME"
+            mkdir -p "$OUTPUT_DIR"
+
+            # Remove files generated by earlier runs before copying the current source set.
+            find "$OUTPUT_DIR" -maxdepth 1 -type f \
+              \( -name '*.JSON' -o -name '*.DEEPLINK' \) -delete
+
+            CONFIG_JSON_NAMES=()
+            CONFIG_DEEPLINK_NAMES=()
+
+            # Copy every JSON file after patches have been applied to the submodule.
+            for SOURCE_JSON in "${SOURCE_JSON_FILES[@]}"; do
+              JSON_NAME="$(basename "$SOURCE_JSON")"
+              OUTPUT_JSON="$OUTPUT_DIR/$JSON_NAME"
+
+              cp -- "$SOURCE_JSON" "$OUTPUT_JSON"
+              jq -e . "$OUTPUT_JSON" >/dev/null
+
+              CONFIG_JSON_NAMES+=("$JSON_NAME")
+              COPIED_JSON_COUNT=$((COPIED_JSON_COUNT + 1))
+            done
+
+            # Use DEFAULT.JSON as the version reference when available, otherwise use the first JSON file.
+            REFERENCE_JSON="$OUTPUT_DIR/DEFAULT.JSON"
+            if [[ ! -f "$REFERENCE_JSON" ]]; then
+              REFERENCE_JSON="$OUTPUT_DIR/$(basename "${SOURCE_JSON_FILES[0]}")"
+            fi
+
+            CURRENT_EPOCH="$(jq -r 'if type == "object" then (.LastUpdated // empty) else empty end' "$REFERENCE_JSON")"
+            [[ "$CURRENT_EPOCH" =~ ^[0-9]+$ ]] || CURRENT_EPOCH="0"
+            CURRENT_TAG="$(epoch_to_tag_utc "$CURRENT_EPOCH")"
+
+            if [[ "$CURRENT_TAG" < "$MAX_TAG" ]]; then
+              NOW_EPOCH="$(date -u +%s)"
+
+              # Keep HAPP release URLs pinned; other routing clients use the latest CDN paths.
+              if [[ "$CONFIG_NAME" == "HAPP" ]]; then
+                GEOIP_URL="https://cdn.jsdelivr.net/gh/${GEOIP_REPO}@${GEOIP_TAG}/release/geoip.dat"
+                GEOSITE_URL="https://cdn.jsdelivr.net/gh/${GEOSITE_REPO}@${GEOSITE_TAG}/release/geosite.dat"
+              else
+                GEOIP_URL="https://cdn.jsdelivr.net/gh/${GEOIP_REPO}/release/geoip.dat"
+                GEOSITE_URL="https://cdn.jsdelivr.net/gh/${GEOSITE_REPO}/release/geosite.dat"
+              fi
+
+              curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused -I "$GEOIP_URL" >/dev/null
+              curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused -I "$GEOSITE_URL" >/dev/null
+
+              for OUTPUT_JSON in "$OUTPUT_DIR"/*.JSON; do
+                TMP_JSON="$(mktemp "${OUTPUT_DIR}/.routing-json.XXXXXX")"
+                if ! jq \
+                  --arg ts "$NOW_EPOCH" \
+                  --arg geoip "$GEOIP_URL" \
+                  --arg geosite "$GEOSITE_URL" \
+                  'if type == "object" then
+                     .LastUpdated = $ts |
+                     .Geoipurl = $geoip |
+                     .Geositeurl = $geosite
+                   else
+                     error("Expected a JSON object")
+                   end' \
+                  "$OUTPUT_JSON" > "$TMP_JSON"; then
+                  rm -f "$TMP_JSON"
+                  echo "ERROR: Failed to update JSON object: $OUTPUT_JSON"
+                  exit 1
+                fi
+                mv -- "$TMP_JSON" "$OUTPUT_JSON"
+              done
+            fi
+
+            # Generate one deeplink for each JSON file in the corresponding root-level directory.
+            for OUTPUT_JSON in "$OUTPUT_DIR"/*.JSON; do
+              JSON_BASE="$(basename "$OUTPUT_JSON" .JSON)"
+              OUTPUT_DEEPLINK="$OUTPUT_DIR/${JSON_BASE}.DEEPLINK"
+              JSON_B64="$(jq -c . "$OUTPUT_JSON" | base64 -w 0)"
+
+              printf '%s://routing/onadd/%s\n' "$SCHEME" "$JSON_B64" > "$OUTPUT_DEEPLINK"
+              CONFIG_DEEPLINK_NAMES+=("${JSON_BASE}.DEEPLINK")
+              GENERATED_DEEPLINK_COUNT=$((GENERATED_DEEPLINK_COUNT + 1))
+            done
+
+            PROCESSED_DIR_NAMES+=("$CONFIG_NAME")
+            PROCESSED_DIR_COUNT=$((PROCESSED_DIR_COUNT + 1))
+
+            CONFIG_JSON_NAMES_JSON="$(printf '%s\n' "${CONFIG_JSON_NAMES[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+            CONFIG_DEEPLINK_NAMES_JSON="$(printf '%s\n' "${CONFIG_DEEPLINK_NAMES[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+
+            CONFIG_MANIFEST="$(jq -cn \
+              --argjson current "$CONFIG_MANIFEST" \
+              --arg directory "$CONFIG_NAME" \
+              --arg scheme "$SCHEME" \
+              --argjson json_files "$CONFIG_JSON_NAMES_JSON" \
+              --argjson deeplink_files "$CONFIG_DEEPLINK_NAMES_JSON" \
+              '$current + [{directory: $directory, scheme: $scheme, json_files: $json_files, deeplink_files: $deeplink_files}]')"
+
+            echo "Processed $CONFIG_NAME: ${#CONFIG_JSON_NAMES[@]} JSON file(s), ${#CONFIG_DEEPLINK_NAMES[@]} deeplink(s)."
+          done
+
+          if (( PROCESSED_DIR_COUNT == 0 )); then
+            echo "ERROR: No first-level directories containing *.JSON files were found in $SRC_DIR."
+            exit 1
+          fi
+
+          # The deploy job requires the original HAPP and INCY routing endpoints.
+          for REQUIRED_DIR in HAPP INCY; do
+            for REQUIRED_FILE in DEFAULT WHITELIST JSONSUB; do
+              if [[ ! -s "$GITHUB_WORKSPACE/$REQUIRED_DIR/$REQUIRED_FILE.JSON" || \
+                    ! -s "$GITHUB_WORKSPACE/$REQUIRED_DIR/$REQUIRED_FILE.DEEPLINK" ]]; then
+                echo "ERROR: Required file is missing or empty: $REQUIRED_DIR/$REQUIRED_FILE"
+                exit 1
+              fi
+            done
+          done
+
+          PROCESSED_DIRS_JSON="$(jq -c '[.[].directory]' <<< "$CONFIG_MANIFEST")"
+
+          HAPP_DEFAULT="$(tr -d '\n\r' < HAPP/DEFAULT.DEEPLINK)"
+          HAPP_WHITELIST="$(tr -d '\n\r' < HAPP/WHITELIST.DEEPLINK)"
+          HAPP_JSON="$(tr -d '\n\r' < HAPP/JSONSUB.DEEPLINK)"
+          INCY_DEFAULT="$(tr -d '\n\r' < INCY/DEFAULT.DEEPLINK)"
+          INCY_WHITELIST="$(tr -d '\n\r' < INCY/WHITELIST.DEEPLINK)"
+          INCY_JSON="$(tr -d '\n\r' < INCY/JSONSUB.DEEPLINK)"
+
+          {
+            echo "geoip_tag=$GEOIP_TAG"
+            echo "geosite_tag=$GEOSITE_TAG"
+            echo "processed_dir_count=$PROCESSED_DIR_COUNT"
+            echo "processed_dirs_json=$PROCESSED_DIRS_JSON"
+            echo "copied_json_count=$COPIED_JSON_COUNT"
+            echo "generated_deeplink_count=$GENERATED_DEEPLINK_COUNT"
+            echo "config_manifest_json=$CONFIG_MANIFEST"
+            echo "happ_default=$HAPP_DEFAULT"
+            echo "happ_whitelist=$HAPP_WHITELIST"
+            echo "happ_json=$HAPP_JSON"
+            echo "incy_default=$INCY_DEFAULT"
+            echo "incy_whitelist=$INCY_WHITELIST"
+            echo "incy_json=$INCY_JSON"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Routing configuration generation"
+            echo
+            echo "- **GeoIP release tag:** \`$GEOIP_TAG\`"
+            echo "- **GeoSite release tag:** \`$GEOSITE_TAG\`"
+            echo "- **Source directory:** \`$SRC_DIR\`"
+            echo "- **Processed directories:** $PROCESSED_DIR_COUNT"
+            echo "- **JSON files copied to the repository root:** $COPIED_JSON_COUNT"
+            echo "- **Deeplinks generated:** $GENERATED_DEEPLINK_COUNT"
+            echo
+            echo "| Directory | URI scheme | JSON files | Deeplinks |"
+            echo "|---|---|---:|---:|"
+            jq -r '.[] | "| `\(.directory)` | `\(.scheme)` | \(.json_files | length) | \(.deeplink_files | length) |"' <<< "$CONFIG_MANIFEST"
+            echo
+            echo "Generated JSON and deeplink files are prepared for commit to the workflow repository. The source submodule remote is never modified."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit and push generated files to workflow repository
+        id: repo_commit
+        shell: bash
+        env:
+          SRC_DIR: ${{ steps.submodule.outputs.src_dir }}
+          CONFIG_MANIFEST_JSON: ${{ steps.routing.outputs.config_manifest_json }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF" != refs/heads/* ]]; then
+            echo "ERROR: This workflow must run on a branch to commit generated files. Current ref: $GITHUB_REF"
+            exit 1
+          fi
+
+          if [[ -z "$CONFIG_MANIFEST_JSON" ]]; then
+            echo "ERROR: Routing configuration manifest is empty."
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Stage only generated JSON/deeplink files and the source submodule pointer.
+          while IFS= read -r CONFIG_DIR; do
+            [[ -n "$CONFIG_DIR" ]] || continue
+
+            if [[ ! "$CONFIG_DIR" =~ ^[A-Za-z][A-Za-z0-9+.-]*$ ]]; then
+              echo "ERROR: Invalid configuration directory in manifest: $CONFIG_DIR"
+              exit 1
+            fi
+
+            git add -A -- \
+              ":(glob)$CONFIG_DIR/*.JSON" \
+              ":(glob)$CONFIG_DIR/*.DEEPLINK"
+          done < <(jq -r '.[].directory' <<< "$CONFIG_MANIFEST_JSON")
+
+          # Record the upstream submodule revision used for this generation without pushing to its remote.
+          git add -- "$SRC_DIR"
+
+          STAGED_FILE_COUNT="$(git diff --cached --name-only | wc -l | tr -d '[:space:]')"
+
+          if git diff --cached --quiet; then
+            COMMIT_STATUS="unchanged"
+            COMMIT_SHA="$(git rev-parse HEAD)"
+            echo "No generated files or submodule reference changes to commit."
+          else
+            COMMIT_MESSAGE="Update routing configs [skip ci] $(date -u +%Y%m%d%H%M)"
+            git commit -m "$COMMIT_MESSAGE"
+            git push origin "HEAD:$GITHUB_REF"
+            COMMIT_STATUS="pushed"
+            COMMIT_SHA="$(git rev-parse HEAD)"
+            echo "Committed and pushed $STAGED_FILE_COUNT changed path(s): $COMMIT_SHA"
+          fi
+
+          {
+            echo "commit_status=$COMMIT_STATUS"
+            echo "commit_sha=$COMMIT_SHA"
+            echo "committed_file_count=$STAGED_FILE_COUNT"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Workflow repository update"
+            echo
+            echo "- **Status:** $COMMIT_STATUS"
+            echo "- **Commit:** \`$COMMIT_SHA\`"
+            echo "- **Changed paths:** $STAGED_FILE_COUNT"
+            echo "- **Target branch:** \`${GITHUB_REF#refs/heads/}\`"
+            echo "- **Source submodule remote:** unchanged"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    needs: update
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy routing configuration to servers
+        id: deploy
+        shell: bash
+        env:
+          HAPP_DEFAULT: ${{ needs.update.outputs.happ_default }}
+          HAPP_WHITELIST: ${{ needs.update.outputs.happ_whitelist }}
+          HAPP_JSON: ${{ needs.update.outputs.happ_json }}
+          INCY_DEFAULT: ${{ needs.update.outputs.incy_default }}
+          INCY_WHITELIST: ${{ needs.update.outputs.incy_whitelist }}
+          INCY_JSON: ${{ needs.update.outputs.incy_json }}
+          DEPLOY_SERVERS: ${{ secrets.DEPLOY_SERVERS }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$DEPLOY_SERVERS" ]]; then
+            echo "DEPLOY_SERVERS secret is empty, exiting."
+            exit 0
+          fi
+
+          if [[ -z "$DEPLOY_SSH_KEY" ]]; then
+            echo "ERROR: DEPLOY_SSH_KEY secret is empty."
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.ssh"
+          KEY_FILE="$HOME/.ssh/deploy_key"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          trap 'rm -f "$KEY_FILE"' EXIT
+
+          SSH_OPTS=(-o StrictHostKeyChecking=no -o ConnectTimeout=10 -i "$KEY_FILE")
+
+          IFS=',' read -r -a RAW_SERVERS <<< "$DEPLOY_SERVERS"
+          SERVERS=()
+          for RAW_SERVER in "${RAW_SERVERS[@]}"; do
+            SERVER="$(printf '%s' "$RAW_SERVER" | xargs)"
+            [[ -n "$SERVER" ]] && SERVERS+=("$SERVER")
+          done
+
+          TOTAL=${#SERVERS[@]}
+          if (( TOTAL == 0 )); then
+            echo "ERROR: DEPLOY_SERVERS does not contain any server entries."
+            exit 1
+          fi
+
+          FAIL_COUNT=0
+          UPDATED_COUNT=0
+          UP_TO_DATE_COUNT=0
+          SERVER_RESULTS=()
+
+          for i in "${!SERVERS[@]}"; do
+            SERVER_NUMBER=$((i + 1))
+            SERVER="${SERVERS[$i]}"
+
+            if RESULT="$(ssh "${SSH_OPTS[@]}" "$SERVER" bash -s -- \
+              "$HAPP_DEFAULT" "$HAPP_WHITELIST" "$HAPP_JSON" \
+              "$INCY_DEFAULT" "$INCY_WHITELIST" "$INCY_JSON" 2>&1 <<'REMOTE_SCRIPT'
+          set -euo pipefail
+
+          HAPP_DEFAULT="$1"
+          HAPP_WHITELIST="$2"
+          HAPP_JSON="$3"
+          INCY_DEFAULT="$4"
+          INCY_WHITELIST="$5"
+          INCY_JSON="$6"
+
+          ACTIONS=""
+
+          # Update geolocation data files when a supported node installation is found.
+          if [ -d /opt/remnanode ]; then
+            TARGET=/opt/remnanode
+          elif [ -d /opt/remnawave/node ]; then
+            TARGET=/opt/remnawave/node
+          else
+            TARGET=""
+          fi
+
+          if [ -n "$TARGET" ]; then
+            NEED_RESTART=false
+
+            REMOTE_GEOIP_SHA=$(sudo curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+              "https://github.com/hydraponique/roscomvpn-geoip/releases/latest/download/geoip.dat.sha256" | awk '{print $1}')
+            REMOTE_GEOSITE_SHA=$(sudo curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+              "https://github.com/hydraponique/roscomvpn-geosite/releases/latest/download/geosite.dat.sha256" | awk '{print $1}')
+
+            if [ -f "$TARGET/geoip.dat" ]; then
+              LOCAL_GEOIP_SHA=$(sudo sha256sum "$TARGET/geoip.dat" | awk '{print $1}')
+            else
+              LOCAL_GEOIP_SHA=""
+            fi
+
+            if [ -f "$TARGET/geosite.dat" ]; then
+              LOCAL_GEOSITE_SHA=$(sudo sha256sum "$TARGET/geosite.dat" | awk '{print $1}')
+            else
+              LOCAL_GEOSITE_SHA=""
+            fi
+
+            if [ "$REMOTE_GEOIP_SHA" != "$LOCAL_GEOIP_SHA" ]; then
+              sudo curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+                -o "$TARGET/geoip.dat" \
+                "https://github.com/hydraponique/roscomvpn-geoip/releases/latest/download/geoip.dat"
+              sudo chmod 777 "$TARGET/geoip.dat"
+              NEED_RESTART=true
+              ACTIONS="${ACTIONS}geoip.dat "
+            fi
+
+            if [ "$REMOTE_GEOSITE_SHA" != "$LOCAL_GEOSITE_SHA" ]; then
+              sudo curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused \
+                -o "$TARGET/geosite.dat" \
+                "https://github.com/hydraponique/roscomvpn-geosite/releases/latest/download/geosite.dat"
+              sudo chmod 777 "$TARGET/geosite.dat"
+              NEED_RESTART=true
+              ACTIONS="${ACTIONS}geosite.dat "
+            fi
+
+            if [ "$NEED_RESTART" = true ]; then
+              cd "$TARGET"
+              sudo docker compose down && sudo docker compose up -d
+              cd /
+            fi
+          fi
+
+          # Update Nginx routing redirects when the expected configuration files exist.
+          if [ -f /etc/nginx/sites-available/default ] && [ -f /etc/nginx/sites-available/incy.conf ]; then
+            update_config() {
+              local FILE="$1" DEF="$2" WL="$3" JS="$4"
+              local TMP
+              TMP=$(mktemp)
+
+              awk -v def="$DEF" -v wl="$WL" -v js="$JS" '
+                /location[[:space:]]*=[[:space:]]*\/[[:space:]]*\{/ { loc="default" }
+                /location[[:space:]]*=[[:space:]]*\/whitelist([[:space:]]|\{)/ { loc="whitelist" }
+                /location[[:space:]]*=[[:space:]]*\/json([[:space:]]|\{)/ { loc="json" }
+                /rewrite \// {
+                  if (loc == "default") { sub(/rewrite \/.*redirect;/, "rewrite / " def " redirect;"); loc="" }
+                  else if (loc == "whitelist") { sub(/rewrite \/.*redirect;/, "rewrite / " wl " redirect;"); loc="" }
+                  else if (loc == "json") { sub(/rewrite \/.*redirect;/, "rewrite / " js " redirect;"); loc="" }
+                }
+                { print }
+              ' "$FILE" > "$TMP"
+
+              sudo mv "$TMP" "$FILE"
+              sudo chmod 644 "$FILE"
+            }
+
+            update_config /etc/nginx/sites-available/default \
+              "$HAPP_DEFAULT" "$HAPP_WHITELIST" "$HAPP_JSON"
+            update_config /etc/nginx/sites-available/incy.conf \
+              "$INCY_DEFAULT" "$INCY_WHITELIST" "$INCY_JSON"
+
+            sudo nginx -t && sudo service nginx restart
+            ACTIONS="${ACTIONS}nginx "
+          fi
+
+          if [ -z "$ACTIONS" ]; then
+            echo "up to date"
+          else
+            echo "updated ${ACTIONS% }"
+          fi
+          REMOTE_SCRIPT
+            )"; then
+              RESULT="$(printf '%s\n' "$RESULT" | tail -n 1)"
+              if [[ "$RESULT" == updated* ]]; then
+                echo "SRV${SERVER_NUMBER} - OK ($RESULT)"
+                SERVER_RESULTS+=("| SRV${SERVER_NUMBER} | OK | ${RESULT#updated } |")
+                UPDATED_COUNT=$((UPDATED_COUNT + 1))
+              else
+                echo "SRV${SERVER_NUMBER} - OK (up to date)"
+                SERVER_RESULTS+=("| SRV${SERVER_NUMBER} | OK | up to date |")
+                UP_TO_DATE_COUNT=$((UP_TO_DATE_COUNT + 1))
+              fi
+            else
+              SSH_EXIT=$?
+              echo "SRV${SERVER_NUMBER} - FAIL (SSH or remote command error, exit $SSH_EXIT)"
+              printf '%s\n' "$RESULT" | tail -n 20
+              SERVER_RESULTS+=("| SRV${SERVER_NUMBER} | FAIL | SSH or remote command error (exit $SSH_EXIT) |")
+              FAIL_COUNT=$((FAIL_COUNT + 1))
+            fi
+          done
+
+          {
+            echo "servers_total=$TOTAL"
+            echo "servers_updated=$UPDATED_COUNT"
+            echo "servers_up_to_date=$UP_TO_DATE_COUNT"
+            echo "servers_failed=$FAIL_COUNT"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Deployment"
+            echo
+            echo "- **Servers:** $TOTAL"
+            echo "- **Updated:** $UPDATED_COUNT"
+            echo "- **Already up to date:** $UP_TO_DATE_COUNT"
+            echo "- **Failed:** $FAIL_COUNT"
+            echo
+            echo "| Server | Status | Result |"
+            echo "|---|---|---|"
+            printf '%s\n' "${SERVER_RESULTS[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if (( FAIL_COUNT > 0 )); then
+            echo "Failed: $FAIL_COUNT/$TOTAL servers"
+            exit 1
+          fi
